@@ -48,7 +48,7 @@ python generate_sample_data.py --output data/sample_spectra.csv
 # Lancer l'application
 streamlit run app.py
 ```
-L'application est accessible sur http://localhost:8502.
+L'application est accessible sur http://localhost:8501.
 
 ## Format des données
 
@@ -75,7 +75,7 @@ pytest tests/ --cov=src --cov-report=term-missing
 
 ```bash
 docker build -t spectral-app .
-docker run -p 8502:8502 spectral-app
+docker run -p 8501:8501 spectral-app
 # ou
 docker compose up --build
 ```
