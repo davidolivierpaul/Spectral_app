@@ -1,0 +1,22 @@
+name: CI - tests & Build Docker
+
+on:
+push:
+branches:[main, develop]
+pull-request:
+branches: [main]
+
+jobs:
+tests:
+name: Tests unitaires (Python ${{ matrix.python-version}})
+run_on: ubuntu-latest
+stategy:
+matrix:
+python_version: ["3.12","3.13"]
+
+steps:
+- name: Checkout du dépôt
+uses: actions/checkout@v4
+
+
+
