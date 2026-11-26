@@ -48,7 +48,7 @@ python generate_sample_data.py --output data/sample_spectra.csv
 # Lancer l'application
 streamlit run app.py
 ```
-L'application est accessible sur http://localhost:8501.
+L'application est accessible sur http://localhost:8502.
 
 ## Format des données
 
@@ -75,7 +75,7 @@ pytest tests/ --cov=src --cov-report=term-missing
 
 ```bash
 docker build -t spectral-app .
-docker run -p 8501:8501 spectral-app
+docker run -p 8502:8502 spectral-app
 # ou
 docker compose up --build
 ```
@@ -146,10 +146,10 @@ sudo docker compose up -d --build
 
 # Vérifier
 sudo docker compose ps 
-curl http://localhost:8501/_stcore/health
+curl http://localhost:8502/_stcore/health
 ```
 Recommandations de production : placer un reverse proxy (Nginx/Traefik) avec
-HTTPS (Let's Encrypt) devant le port 8501, restreindre l'accès via pare-feu/VPN
+HTTPS (Let's Encrypt) devant le port 8502, restreindre l'accès via pare-feu/VPN
 et activer l'authentification selon la politique de sécurité de l'organisation.
 
 ## CI/CD
