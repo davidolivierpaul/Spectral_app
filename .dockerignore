@@ -1,0 +1,13 @@
+.git
+.github
+__pycache__/
+*.pyc
+.pytest_cache/
+.venv/
+venv/
+logs/
+tests/
+coverage.xml
+.coverage
+*.csv
+*.xlsx
