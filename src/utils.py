@@ -106,6 +106,34 @@ def validate_wavenumbers(wavenumbers: np.ndarray, n_features: int) -> None:
 
 
 # -----------------------------------------------------
+# Valeurs manquantes
+# -----------------------------------------------------
+
+
+def valid_target_mask(values) -> np.ndarray:
+    """
+    Masque booléen des valeurs renseignées d'une cible.
+
+    Numérique : valeur finie (ni NaN ni inf). Autre (classes) : ni NaN/None
+    ni chaîne vide ou textuellement manquante ("nan", "none", "na", "n/a").
+    """
+    ser = pd.Series(np.asarray(values, dtype=object).ravel())
+    num = pd.to_numeric(ser, errors="coerce")
+    if num.notna().sum() == ser.notna().sum():  # cible numérique
+        return np.isfinite(num.to_numpy(dtype=float))
+    text = ser.astype(str).str.strip().str.lower()
+    missing = text.isin(["", "nan", "none", "na", "n/a", "<na>"])
+    return (ser.notna() & ~missing).to_numpy()
+
+
+def expand_to_full(values, mask: np.ndarray) -> np.ndarray:
+    """Replace `values` (lignes valides) à leur place dans un vecteur complet, NaN ailleurs."""
+    out = np.full(len(mask), np.nan)
+    out[np.asarray(mask, dtype=bool)] = np.asarray(values, dtype=float).ravel()
+    return out
+
+
+# -----------------------------------------------------
 # Export
 # -----------------------------------------------------
 

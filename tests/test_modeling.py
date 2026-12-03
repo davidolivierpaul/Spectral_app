@@ -64,7 +64,7 @@ def test_pca_transform_consistent(regression_data):
 def test_pls_fit_predict(regression_data):
     X, y, _ = regression_data
     m = SpectralModeler()
-    m.fit_pls(X, y, n_componenets=3)
+    m.fit_pls(X, y, n_components=3)
     y_pred = m.predict(X)
     assert y_pred.shape == y.shape
     metrics = m.get_metrics(y, y_pred)
@@ -73,7 +73,7 @@ def test_pls_fit_predict(regression_data):
     
 def test_pls_cross_validation(regression_data):
     X, y, _ = regression_data
-    res = SpectralModeler().cross_validate_pls(X, y, n_componenets=3)
+    res = SpectralModeler().cross_validate_pls(X, y, n_components=3)
     assert res["R2_cv"] > 0.9
     assert res["y_pred_cv"].shape== y.shape
     assert res["RMSECV"] > 0

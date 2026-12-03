@@ -24,8 +24,10 @@ from src.preprocessing import SpectralPreprocessor
 from src.utils import (
     dataframe_to_csv_bytes,
     dataframes_to_excel_bytes,
+    expand_to_full,
     get_logger,
     setup_logging,
+    valid_target_mask,
 )
 from src import visualization as viz
 
@@ -382,8 +384,15 @@ def render_home() -> None:
 # ---------------------------------
 
 
-def _show_regression_cv(cv_res: dict, y: np.ndarray, title: str, state_key: str, ids) -> None:
-    """Affiche métriques + prédit/mesuré (CV) et mémorise les résultats pour l'export."""
+def _show_regression_cv(
+    cv_res: dict, y: np.ndarray, title: str, state_key: str, ids, mask: np.ndarray
+) -> None:
+    """
+    Affiche métriques + prédit/mesuré (CV) et mémorise les résultats pour l'export.
+
+    `y` ne contient que les échantillons valides ; l'export est réaligné sur tous
+    les échantillons (cellules vides pour ceux exclus).
+    """
     k1, k2 = st.columns(2)
     k1.metric("Q² (CV)", f"{cv_res['R2_cv']:.3f}")
     k2.metric("RMSECV", f"{cv_res['RMSECV']:.3f}")
@@ -392,7 +401,11 @@ def _show_regression_cv(cv_res: dict, y: np.ndarray, title: str, state_key: str,
         width="stretch",
     )
     st.session_state[state_key] = pd.DataFrame(
-        {"sample_id": ids, "mesure": y, "predit_cv": np.ravel(cv_res["y_pred_cv"])}
+        {
+            "sample_id": ids,
+            "mesure": expand_to_full(y, mask),
+            "predit_cv": expand_to_full(cv_res["y_pred_cv"], mask),
+        }
     )
 
 
@@ -414,7 +427,17 @@ def render_pls_tab(dataset, X_proc, wn, num_cols) -> None:
         ),
     )
     target = st.selectbox("Variable cible", num_cols, key="pls_target")
-    y = dataset.metadata[target].to_numpy(dtype=float)
+    y_full = pd.to_numeric(dataset.metadata[target], errors="coerce").to_numpy(dtype=float)
+
+    # Valeurs manquantes : seuls les échantillons renseignés pour cette cible sont utilisés
+    mask = valid_target_mask(y_full)
+    n_total, n_valid = len(mask), int(mask.sum())
+    if n_valid < n_total:
+        st.info(
+            f"🧹 {n_total - n_valid} échantillon(s) sans valeur pour « {target} » exclus : "
+            f"{n_valid}/{n_total} utilisés pour le modèle."
+        )
+    X_fit, y = X_proc[mask], y_full[mask]
     c1, c2 = st.columns(2)
     n_lv = c1.slider(
         "Variables latentes", 1, 20, config.DEFAULT_MODELING["pls_n_components"], key="pls_nlv"
@@ -423,16 +446,22 @@ def render_pls_tab(dataset, X_proc, wn, num_cols) -> None:
         "Plis de validation croisée", 2, 10, config.DEFAULT_MODELING["cv_folds"], key="pls_folds"
     )
     random_state = config.DEFAULT_MODELING["random_state"]
+    if n_valid < max(10, 2 * folds):
+        st.warning(
+            f"Seulement {n_valid} échantillon(s) exploitable(s) pour « {target} » : "
+            "trop peu pour une validation croisée fiable."
+        )
+        return
 
     # --------------------------- PLS global ---------------------------
     if method == "PLS (global)":
         if st.button("Lancer la PLS", type="primary", key="pls_go"):
             try:
                 m = SpectralModeler(random_state)
-                m.fit_pls(X_proc, y, n_lv, cross_validate=False)
-                y_cal = m.predict(X_proc)
+                m.fit_pls(X_fit, y, n_lv, cross_validate=False)
+                y_cal = m.predict(X_fit)
                 cal = m.get_metrics(y, y_cal)
-                cv_res = m.cross_validate_pls(X_proc, y, n_lv, folds)
+                cv_res = m.cross_validate_pls(X_fit, y, n_lv, folds)
 
                 k1, k2, k3, k4 = st.columns(4)
                 k1.metric("R² (calibration)", f"{cal['R2']:.3f}")
@@ -456,9 +485,9 @@ def render_pls_tab(dataset, X_proc, wn, num_cols) -> None:
                 st.session_state["pls_results"] = pd.DataFrame(
                     {
                         "sample_id": dataset.sample_ids,
-                        "mesure": y,
-                        "predit_calibration": np.ravel(y_cal),
-                        "predit_cv": np.ravel(cv_res["y_pred_cv"]),
+                        "mesure": y_full,
+                        "predit_calibration": expand_to_full(y_cal, mask),
+                        "predit_cv": expand_to_full(cv_res["y_pred_cv"], mask),
                     }
                 )
             except Exception as exc:
@@ -503,11 +532,11 @@ def render_pls_tab(dataset, X_proc, wn, num_cols) -> None:
             try:
                 with st.spinner("Validation croisée LWPLS en cours (plus lent que la PLS)..."):
                     cv_res = m.cross_validate_lwpls(
-                        X_proc, y, n_components=n_lv, sigma=sigma, metric=metric, cv=folds
+                        X_fit, y, n_components=n_lv, sigma=sigma, metric=metric, cv=folds
                     )
                 _show_regression_cv(
                     cv_res, y, f"LWPLS (sigma={sigma:.2f}) - Prédit vs Mesuré (CV)",
-                    "lwpls_results", dataset.sample_ids,
+                    "lwpls_results", dataset.sample_ids, mask,
                 )
             except Exception as exc:
                 logger.error("Erreur LWPLS : %s\n%s", exc, traceback.format_exc())
@@ -522,10 +551,10 @@ def render_pls_tab(dataset, X_proc, wn, num_cols) -> None:
             try:
                 with st.spinner("Recherche du sigma optimal en cours..."):
                     opt = m.optimize_lwpls_sigma(
-                        X_proc, y, n_components=n_lv, metric=metric, cv=folds
+                        X_fit, y, n_components=n_lv, metric=metric, cv=folds
                     )
                     cv_res = m.cross_validate_lwpls(
-                        X_proc, y, n_components=n_lv,
+                        X_fit, y, n_components=n_lv,
                         sigma=opt["best_sigma"], metric=metric, cv=folds,
                     )
                 st.success(
@@ -552,7 +581,7 @@ def render_pls_tab(dataset, X_proc, wn, num_cols) -> None:
                 _show_regression_cv(
                     cv_res, y,
                     f"LWPLS (sigma optimal={opt['best_sigma']:.3g}) - Prédit vs Mesuré (CV)",
-                    "lwpls_results", dataset.sample_ids,
+                    "lwpls_results", dataset.sample_ids, mask,
                 )
             except Exception as exc:
                 logger.error("Erreur LWPLS : %s\n%s", exc, traceback.format_exc())
@@ -563,6 +592,34 @@ def render_pls_tab(dataset, X_proc, wn, num_cols) -> None:
         "chaque spectre à prédire. Elle est donc plus lente que la PLS globale sur de "
         "grands jeux de données."
     )
+
+
+def render_nan_report(dataset) -> None:
+    """Résumé des valeurs manquantes détectées au chargement (barre latérale)."""
+    rep = getattr(dataset, "nan_report", None) or {}
+    meta_nan = rep.get("metadata_nan", {})
+    issues = (
+        rep.get("spectral_nan", 0) or rep.get("dropped_columns") or meta_nan
+    )
+    if not issues:
+        return
+    with st.sidebar.expander("⚠️ Valeurs manquantes", expanded=False):
+        if rep.get("spectral_nan"):
+            st.write(
+                f"**Spectres :** {rep['spectral_nan']} valeur(s) dans "
+                f"{rep['spectra_affected']} spectre(s), interpolées linéairement."
+            )
+        if rep.get("dropped_columns"):
+            st.write(
+                f"**{len(rep['dropped_columns'])} colonne(s) spectrale(s) vide(s)** supprimée(s)."
+            )
+        if meta_nan:
+            st.write("**Métadonnées / cibles** (lignes exclues automatiquement des modèles) :")
+            st.dataframe(
+                pd.DataFrame({"colonne": list(meta_nan), "manquants": list(meta_nan.values())}),
+                hide_index=True,
+                width="stretch",
+            )
 
 
 # ---------------------------------
@@ -606,6 +663,7 @@ def main() -> None:
     )
 
     st.sidebar.success(f"{dataset.n_samples} spectres x {dataset.n_features} points")
+    render_nan_report(dataset)
 
     # --- prétraitement ----
     params = sidebar_preprocessing(dataset.wavenumbers.min(), dataset.wavenumbers.max())
@@ -737,7 +795,15 @@ def main() -> None:
             st.info("Aucune colonne catégorielle de métadonnées disponible.")
         else:
             label_col = st.selectbox("Variable de classe", cat_cols, key="clf_target")
-            labels = dataset.metadata[label_col].astype(str).to_numpy()
+            raw_labels = dataset.metadata[label_col].to_numpy()
+            lab_mask = valid_target_mask(raw_labels)
+            labels = raw_labels[lab_mask].astype(str)
+            X_clf = X_proc[lab_mask]
+            if not lab_mask.all():
+                st.info(
+                    f"🧹 {int((~lab_mask).sum())} échantillon(s) sans classe renseignée "
+                    f"pour « {label_col} » exclus : {int(lab_mask.sum())}/{len(lab_mask)} utilisés."
+                )
             method = st.radio(
                 "Algorithme",
                 ["svm", "rf"],
@@ -755,7 +821,7 @@ def main() -> None:
             if st.button("Lancer la classification", type="primary"):
                 try:
                     m = SpectralModeler(config.DEFAULT_MODELING["random_state"])
-                    res = m.cross_validate_classifier(X_proc, labels, method, cv_k, **kwargs)
+                    res = m.cross_validate_classifier(X_clf, labels, method, cv_k, **kwargs)
                     k1, k2 = st.columns(2)
                     k1.metric("Exactitude (CV)", f"{res['accuracy']:.3f}")
                     k2.metric("F1 macro", f"{res['f1_macro']:.3f}")

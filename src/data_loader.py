@@ -26,6 +26,9 @@ class SpectralDataset:
     sample_ids: List[str]       # identifiants des échantillons
     metadata: pd.DataFrame = field(default_factory=pd.DataFrame)
     source_name: str = ""
+    # Rapport des valeurs manquantes (rempli au chargement) :
+    #   spectral_nan, spectra_affected, dropped_columns, metadata_nan {col: n}
+    nan_report: Dict[str, Any] = field(default_factory=dict)
 
     @property
     def n_samples(self) -> int:
@@ -52,13 +55,20 @@ class SpectralDataLoader:
 
     SUPPORTED_EXTENSIONS = ("csv", "xlsx", "xls", "jdx", "dx")
 
-    def __init__(self, metadata_columns: Optional[List[str]] = None) -> None:
+    def __init__(
+        self,
+        metadata_columns: Optional[List[str]] = None,
+        max_nan_fraction: float = 0.2,
+    ) -> None:
         """
         Args:
             metadata_columns: colonnes à forcer comme métadonnées
                 (même si leur nom est numérique).
+            max_nan_fraction: part maximale de NaN tolérée par spectre
+                (au-delà, le chargement échoue avec la liste des spectres).
         """
         self.metadata_columns = metadata_columns or []
+        self.max_nan_fraction = max_nan_fraction
 
     # ----------------------------------------------------------------------------
     # Point d'entrée principal
@@ -266,6 +276,17 @@ class SpectralDataLoader:
         order = np.argsort(wavenumbers)
         wavenumbers = wavenumbers[order]
         X = X[:, order]
+
+        # Colonnes spectrales entièrement vides : supprimées (les interpoler
+        # inventerait des données à partir des voisines)
+        empty_cols = np.isnan(X).all(axis=0)
+        dropped_columns = wavenumbers[empty_cols].tolist()
+        if empty_cols.any():
+            logger.warning("%d colonnes spectrales entièrement vides supprimées.", empty_cols.sum())
+            X = X[:, ~empty_cols]
+            wavenumbers = wavenumbers[~empty_cols]
+            if X.shape[1] < 3:
+                raise ValueError("Moins de 3 colonnes spectrales renseignées.")
         metadata = (
             df[meta_cols].reset_index(drop=True)
             if meta_cols
@@ -288,6 +309,7 @@ class SpectralDataLoader:
             sample_ids=sample_ids,
             metadata=metadata,
             source_name=name,
+            nan_report={"dropped_columns": dropped_columns},
         )
 
     @staticmethod
@@ -312,11 +334,30 @@ class SpectralDataLoader:
             ValueError: données incohérentes.
         """
         min_samples = 1 if allow_single else 2
+        nan_mask = np.isnan(dataset.X)
+        report = dataset.nan_report
+        report["spectral_nan"] = int(nan_mask.sum())
+        report["spectra_affected"] = int(nan_mask.any(axis=1).sum())
+        report["metadata_nan"] = (
+            {str(c): int(n) for c, n in dataset.metadata.isna().sum().items() if n > 0}
+            if not dataset.metadata.empty
+            else {}
+        )
         # Tolérance aux NaN isolés : interpolés avant validation
-        if np.isnan(dataset.X).any():
-            n_nan = int(np.isnan(dataset.X).sum())
-            logger.warning("%d valeurs NaN détectées : interpolation linéaire.", n_nan)
-            dataset.X = self._interpolate_nan(dataset.X)
+        if nan_mask.any():
+            frac = nan_mask.mean(axis=1)
+            too_many = np.flatnonzero(frac > self.max_nan_fraction)
+            if too_many.size:
+                ids = [str(dataset.sample_ids[i]) for i in too_many[:5]]
+                raise ValueError(
+                    f"{too_many.size} spectre(s) ont plus de {self.max_nan_fraction:.0%} de "
+                    f"valeurs manquantes (ex. : {', '.join(ids)}). Corrigez ou retirez-les."
+                )
+            logger.warning(
+                "%d valeurs NaN détectées dans %d spectre(s) : interpolation linéaire.",
+                report["spectral_nan"], report["spectra_affected"],
+            )
+            dataset.X = self._interpolate_nan(dataset.X, dataset.wavenumbers)
 
         validate_spectral_array(dataset.X, min_samples)
         validate_wavenumbers(dataset.wavenumbers, dataset.X.shape[1])
@@ -324,10 +365,14 @@ class SpectralDataLoader:
             raise ValueError("Nombre d'identifiants différent du nombre de spectres.")
 
     @staticmethod
-    def _interpolate_nan(X: np.ndarray) -> np.ndarray:
-        """Interpole linéairement les NaN le long de l'axe spectral."""
+    def _interpolate_nan(X: np.ndarray, x_axis: Optional[np.ndarray] = None) -> np.ndarray:
+        """
+        Interpole linéairement les NaN le long de l'axe spectral (en nombre
+        d'onde si fourni, sinon en indice). Aux extrémités, la valeur valide
+        la plus proche est reconduite.
+        """
         X = X.copy()
-        idx = np.arange(X.shape[1])
+        idx = np.arange(X.shape[1]) if x_axis is None else np.asarray(x_axis, dtype=float)
         for i in range(X.shape[0]):
             mask = np.isnan(X[i])
             if mask.all():
