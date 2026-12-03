@@ -47,6 +47,66 @@ class SpectralPreprocessor:
         if X.ndim != 2:
             raise ValueError("X doit être une matrice 2D (échantillons x variables).")
         return X
+    
+    # --------------------------------------------------
+    # Selection range spectrale
+    # --------------------------------------------------  
+    
+
+    @staticmethod
+    def build_range_mask(wavenumbers: np.ndarray, ranges: list) -> np.ndarray:
+        """
+        Construit un masque booléen incluant uniquement les points situés dans une ou plusieurs plages spectrales données.
+        
+        Permet de sélectionner des régions non-contigués, par exemple pour exclure la bande d'eau (1600-1700 cm-1) tout en gardant 
+        les régions d'intérêt de part et d'autre.
+        
+        Args:
+            wavenumbers: nombres d'onde, shape (n_wavenumbers,).
+            ranges: liste de tuples (min, max), ex:[(900, 1200), (1550, 1750)]. Liste vide = tout conservé.
+        
+        Returns:
+            Masque booléen, shape (n_wavenumbers,). True = point conservé.
+        
+        Raises:
+            ValueError: si un range a min >= max, ou si aucun point des données ne tombe dans les ranges fournis
+        """
+        wavenumbers = np.asarray(wavenumbers, dtype=float)
+        
+        if not ranges:
+            return np.ones(len(wavenumbers), dtype=bool)
+
+        mask = np.zeros(len(wavenumbers), dtype=bool)
+        for wn_min, wn_max in ranges:
+            if wn_min >= wn_max:
+                raise ValueError(
+                    f"Range invalide : borne min ({wn_min}) doit être " 
+                    f"strictement inférieure à la borne max ({wn_max})."
+                )
+            mask |= (wavenumbers >= wn_min) & (wavenumbers <= wn_max)
+        if not mask.any():
+            raise ValueError(
+                "Aucun point spectral ne tombe dans les ranges sélectionnés."
+                f"Plage disponible : [{wavenumbers.min():.1f},{wavenumbers.max(): .1f}] cm-1."
+            )
+        return mask
+        
+    def select_ranges(self, X: np.ndarray, wavenumbers: np.ndarray, ranges: list) -> tuple:
+        """
+        Applique une sélection de plage(s) spectrale(s) sur la matrice X.
+        
+        Args:
+            x: matrice spectrale, shape (n_samples, n_wavenumbers).
+            wavenumbers: nombres d'onde correspondants.
+            ranges: liste de tuples (min, max) à conserver.
+            
+        Returns:
+            Tuple (X_selected, wavenumbers_selected, mask).
+        """
+        X = np.asarray(X, dtype=float)
+        mask = self.build_range_mask(wavenumbers, ranges)
+        return X[:, mask], np.asarray(wavenumbers)[mask], mask
+    
 
     # --------------------------------------------------
     # Correction de baseline

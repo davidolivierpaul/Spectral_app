@@ -12,7 +12,6 @@ Usage :
 import argparse 
 from pathlib import Path
 
-from matplotlib.pylab import norm
 import numpy as np 
 import pandas as pd
 
@@ -55,7 +54,7 @@ def generate_dataset(
     # analyte
         s += lorentzian(wn, 1450, 25, rng.uniform(0.3, 0.6))
     # interférent
-        s*= gaussian(wn, 1650, 30, rng.uniform(0.2, 0.4))
+        s += gaussian(wn, 1650, 30, rng.uniform(0.2, 0.4))
     # amide I
         if classes[i] == "B":
             s += gaussian(wn, 1250, 20, 0.5)
@@ -68,7 +67,7 @@ def generate_dataset(
         spectra[i] = s
     df_spec = pd.DataFrame(spectra, columns=[f"{w:.2f}" for w in wn])
     df_meta = pd.DataFrame({
-        "sample_id": [f"S{i + 1:04d}" for 1 in range(n_samples)],
+        "sample_id": [f"S{i + 1:04d}" for i in range(n_samples)],
         "concentration": concentration.round(3),
         "classe": classes,
     })
@@ -79,8 +78,8 @@ def main() -> None:
     parser.add_argument("--n-samples", type=int, default=120)
     parser.add_argument("--n-points", type=int, default=600)
     parser.add_argument("--noise", type=float, default=0.01)
-    parser.add_argument("--seed", type-int, default=42)
-    parser.add_argument("--output", type-str, default="data/sample_spectra.csv")
+    parser.add_argument("--seed", type=int, default=42)
+    parser.add_argument("--output", type=str, default="data/sample_spectra.csv")
     args = parser.parse_args()
 
     out = Path(args. output)

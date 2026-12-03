@@ -1,18 +1,20 @@
 """
 Spectral Analysis App - Main Streamlit application.
 
-Provides an interactive interface for loading, processing, visualizing
-and modeling spectral data (Raman, NIR, IR, UV-Vis, ...).
+Provides an interactive interface for generating, loading, processing,
+visualizing and modeling spectral data (Raman, NIR, IR, UV-Vis, ...).
 
 Run with:
     streamlit run app.py
 """
 
+import importlib
 import io
 import traceback
 
 import numpy as np
 import pandas as pd
+import plotly.graph_objects as go
 import streamlit as st
 
 import config
@@ -41,6 +43,21 @@ st.set_page_config(
 )
 
 NONE_LABEL = "(Aucun)"
+MAX_RANGES = 6
+
+# Emplacements possibles des scripts de génération (selon l'arborescence du projet)
+_GEN_BATCHES_MODULES = [
+    "generate_batches",
+    "src.generate_batches",
+    "data_generation.generate_batches",
+    "spectral_tool.data_generation.generate_batches",
+]
+_GEN_SAMPLE_MODULES = [
+    "generate_sample_data",
+    "src.generate_sample_data",
+    "data_generation.generate_sample_data",
+    "spectral_tool.data_generation.generate_sample_data",
+]
 
 # ---------------------------------
 # Fonctions utilitaires (cache)
@@ -53,19 +70,51 @@ def load_file(file_bytes: bytes, filename: str) -> SpectralDataset:
     return SpectralDataLoader().load(io.BytesIO(file_bytes), filename=filename)
 
 
+def _import_first(modules: list, attr: str):
+    """Importe `attr` depuis le premier module de la liste qui existe."""
+    last_exc = None
+    for name in modules:
+        try:
+            return getattr(importlib.import_module(name), attr)
+        except ImportError as exc:
+            last_exc = exc
+    raise ImportError(
+        f"Impossible d'importer `{attr}` (modules essayés : {', '.join(modules)}). "
+        f"Dernière erreur : {last_exc}"
+    )
+
+
+def _jsonable(value):
+    """Convertit récursivement tuples/arrays en listes pour st.json."""
+    if isinstance(value, (tuple, list)):
+        return [_jsonable(v) for v in value]
+    if isinstance(value, np.generic):
+        return value.item()
+    return value
+
+
 def sidebar_preprocessing(wn_min: float, wn_max: float) -> dict:
     """Construit l'interface de sélection du prétraitement et retourne les paramètres."""
     st.sidebar.header("🧪 Prétraitement")
     p = dict(config.DEFAULT_PREPROCESSING)
 
-    with st.sidebar.expander("Région spectrale", expanded=False):
-        region = st.slider(
-            "Plage (cm-1)",
-            float(wn_min),
-            float(wn_max),
-            (float(wn_min), float(wn_max)),
+    with st.sidebar.expander("Régions spectrales", expanded=False):
+        st.caption(
+            "Une ou plusieurs plages (éventuellement non contiguës) sont conservées. "
+            "Exemple : exclure la bande d'eau en gardant les régions de part et d'autre."
         )
-        p["region"] = region
+        n_ranges = int(st.number_input("Nombre de plages", 1, MAX_RANGES, 1, key="n_ranges"))
+        ranges = []
+        for k in range(n_ranges):
+            lo, hi = st.slider(
+                f"Plage {k + 1} (cm-1)",
+                float(wn_min),
+                float(wn_max),
+                (float(wn_min), float(wn_max)),
+                key=f"range_{k}_{wn_min:.1f}_{wn_max:.1f}",
+            )
+            ranges.append((float(lo), float(hi)))
+        p["ranges"] = ranges
 
     p["baseline_method"] = st.sidebar.selectbox(
         "Correction de baseline",
@@ -108,6 +157,370 @@ def sidebar_preprocessing(wn_min: float, wn_max: float) -> dict:
 
 
 # ---------------------------------
+# Onglet Génération de dataset
+# ---------------------------------
+
+
+def _is_spectral_column(name) -> bool:
+    """Colonne spectrale : nom numérique ("600.00") ou préfixé "wn_"."""
+    text = str(name)
+    if text.startswith("wn_"):
+        text = text[3:]
+    try:
+        float(text)
+        return True
+    except ValueError:
+        return False
+
+
+def _to_csv_bytes(df: pd.DataFrame) -> bytes:
+    return df.to_csv(index=False).encode("utf-8")
+
+
+def _generate_cho(n_batches, base_seed, duration, sim_int, out_int) -> dict:
+    """Génère le dataset CHO multi-batchs (generate_batches.py)."""
+    generate_batches = _import_first(_GEN_BATCHES_MODULES, "generate_batches")
+    build_combined = _import_first(_GEN_BATCHES_MODULES, "build_combined")
+
+    progress = st.progress(0.0, text="Simulation des batchs...")
+
+    def on_progress(i: int, n: int) -> None:
+        progress.progress(i / n, text=f"Batch {i}/{n} simulé")
+
+    process_all, spectra_all = generate_batches(
+        n_batches=n_batches,
+        base_seed=base_seed,
+        duration_h=duration,
+        sim_interval_h=sim_int,
+        output_interval_h=out_int,
+        progress_callback=on_progress,
+    )
+    progress.progress(1.0, text="Assemblage des fichiers...")
+    combined = build_combined(process_all, spectra_all)
+    progress.empty()
+
+    prefix = f"cho_{n_batches}_batches"
+    return {
+        "combined": combined,
+        "primary": f"{prefix}_combined.csv",
+        "files": {
+            f"{prefix}_combined.csv": _to_csv_bytes(combined),
+            f"{prefix}_process_data.csv": _to_csv_bytes(process_all),
+            f"{prefix}_raman_spectra.csv": _to_csv_bytes(spectra_all),
+        },
+    }
+
+
+def _generate_simple(n_samples, n_points, wn_lo, wn_hi, noise, seed) -> dict:
+    """Génère le dataset de spectres synthétiques (generate_sample_data.py)."""
+    generate_dataset = _import_first(_GEN_SAMPLE_MODULES, "generate_dataset")
+    df = generate_dataset(
+        n_samples=n_samples,
+        n_points=n_points,
+        wn_min=wn_lo,
+        wn_max=wn_hi,
+        noise=noise,
+        seed=seed,
+    )
+    name = "sample_spectra.csv"
+    return {"combined": df, "primary": name, "files": {name: _to_csv_bytes(df)}}
+
+
+def render_generation_tab(has_uploaded_file: bool) -> None:
+    """Onglet de génération : paramètres, aperçu, téléchargement, chargement dans l'app."""
+    st.subheader("Générer un dataset")
+    st.caption(
+        "Crée un jeu de données de démonstration, le télécharge, ou le charge "
+        "directement dans l'application."
+    )
+
+    mode = st.radio(
+        "Type de dataset",
+        ["Bioréacteur CHO (multi-batchs)", "Spectres Raman synthétiques (simple)"],
+        horizontal=True,
+        key="gen_mode",
+    )
+    is_cho = mode.startswith("Bior")
+
+    if is_cho:
+        c1, c2, c3 = st.columns(3)
+        n_batches = int(c1.number_input("Nombre de batchs", 1, 200, 50, key="gen_nb"))
+        base_seed = int(c2.number_input("Graine de base", 0, 1_000_000, 42, key="gen_seed"))
+        duration = int(c3.number_input("Durée d'un batch (h)", 4, 1000, 336, key="gen_dur"))
+        c4, c5 = st.columns(2)
+        sim_int = int(c4.number_input("Pas de simulation (h)", 1, 24, 4, key="gen_sim"))
+        out_int = int(c5.number_input("Pas d'export (h)", 1, 168, 12, key="gen_out"))
+
+        error = None
+        if duration % sim_int != 0:
+            error = "La durée doit être un multiple du pas de simulation."
+        elif out_int % sim_int != 0:
+            error = "Le pas d'export doit être un multiple du pas de simulation."
+        if error:
+            st.error(error)
+        else:
+            n_rows = n_batches * (duration // out_int + 1)
+            st.caption(
+                f"≈ {n_rows} spectres de 1200 points (600-1800 cm-1). "
+                "Chaque batch est simulé avec la graine « graine de base + n° du batch »."
+            )
+    else:
+        c1, c2, c3 = st.columns(3)
+        n_samples = int(c1.number_input("Nombre de spectres", 10, 5000, 120, key="gen_ns"))
+        n_points = int(c2.number_input("Points par spectre", 50, 5000, 600, key="gen_np"))
+        seed = int(c3.number_input("Graine", 0, 1_000_000, 42, key="gen_seed2"))
+        c4, c5, c6 = st.columns(3)
+        wn_lo = float(c4.number_input("Nombre d'onde min", 100.0, 5000.0, 600.0, key="gen_wlo"))
+        wn_hi = float(c5.number_input("Nombre d'onde max", 100.0, 5000.0, 1800.0, key="gen_whi"))
+        noise = float(c6.number_input("Bruit", 0.0, 0.5, 0.01, 0.005, format="%.3f", key="gen_noise"))
+        error = "Le nombre d'onde min doit être < max." if wn_lo >= wn_hi else None
+        if error:
+            st.error(error)
+
+    if st.button("Générer le dataset", type="primary", disabled=bool(error), key="gen_go"):
+        try:
+            with st.spinner("Génération en cours..."):
+                if is_cho:
+                    result = _generate_cho(n_batches, base_seed, duration, sim_int, out_int)
+                else:
+                    result = _generate_simple(n_samples, n_points, wn_lo, wn_hi, noise, seed)
+            st.session_state["gen_result"] = result
+        except Exception as exc:
+            logger.error("Erreur de génération : %s\n%s", exc, traceback.format_exc())
+            st.session_state.pop("gen_result", None)
+            st.error(f"❌ Erreur de génération : {exc}")
+
+    result = st.session_state.get("gen_result")
+    if result is None:
+        return
+
+    df = result["combined"]
+    spec_cols = [c for c in df.columns if _is_spectral_column(c)]
+    meta_cols = [c for c in df.columns if c not in spec_cols]
+    st.success(
+        f"Dataset prêt : {len(df)} spectres x {len(spec_cols)} points, "
+        f"{len(meta_cols)} colonnes de métadonnées."
+    )
+
+    st.markdown("**Aperçu des métadonnées**")
+    st.dataframe(df[meta_cols].head(15), width="stretch")
+
+    wn = np.array([float(str(c).replace("wn_", "")) for c in spec_cols])
+    step = max(1, len(df) // 30)
+    st.plotly_chart(
+        viz.spectra_plot(
+            df[spec_cols].to_numpy(dtype=float)[::step],
+            wn,
+            df[meta_cols[0]].astype(str).to_numpy()[::step],
+            title="Aperçu des spectres générés",
+        ),
+        width="stretch",
+    )
+
+    st.markdown("**Téléchargement**")
+    cols = st.columns(len(result["files"]))
+    for col, (fname, data) in zip(cols, result["files"].items()):
+        col.download_button(f"⬇️ {fname}", data, fname, "text/csv", key=f"dl_{fname}")
+
+    if st.button("📥 Utiliser ce dataset dans l'application", key="gen_use"):
+        st.session_state["generated_file"] = (result["files"][result["primary"]], result["primary"])
+        st.rerun()
+    if has_uploaded_file:
+        st.info(
+            "Un fichier est déjà chargé dans la barre latérale : il reste prioritaire. "
+            "Retirez-le pour utiliser le dataset généré."
+        )
+
+
+# ---------------------------------
+# Onglet Régression
+# ---------------------------------
+
+
+def _show_regression_cv(cv_res: dict, y: np.ndarray, title: str, state_key: str, ids) -> None:
+    """Affiche métriques + prédit/mesuré (CV) et mémorise les résultats pour l'export."""
+    k1, k2 = st.columns(2)
+    k1.metric("Q² (CV)", f"{cv_res['R2_cv']:.3f}")
+    k2.metric("RMSECV", f"{cv_res['RMSECV']:.3f}")
+    st.plotly_chart(
+        viz.predicted_vs_actual_plot(y, cv_res["y_pred_cv"], title),
+        width="stretch",
+    )
+    st.session_state[state_key] = pd.DataFrame(
+        {"sample_id": ids, "mesure": y, "predit_cv": np.ravel(cv_res["y_pred_cv"])}
+    )
+
+
+def render_pls_tab(dataset, X_proc, wn, num_cols) -> None:
+    if not num_cols:
+        st.info("Aucune colonne numérique de métadonnées disponible comme cible.")
+        return
+
+    method = st.radio(
+        "Méthode de régression",
+        ["PLS (global)", "LWPLS (local)"],
+        horizontal=True,
+        key="reg_method",
+        help=(
+            "PLS global : un seul modèle ajusté sur tout le jeu de données.\n\n"
+            "LWPLS (Locally Weighted PLS) : un modèle local est ré-ajusté pour chaque "
+            "spectre à prédire, pondéré par sa proximité aux échantillons "
+            "d'entraînement. Utile si la relation X→y est non linéaire."
+        ),
+    )
+    target = st.selectbox("Variable cible", num_cols, key="pls_target")
+    y = dataset.metadata[target].to_numpy(dtype=float)
+    c1, c2 = st.columns(2)
+    n_lv = c1.slider(
+        "Variables latentes", 1, 20, config.DEFAULT_MODELING["pls_n_components"], key="pls_nlv"
+    )
+    folds = c2.slider(
+        "Plis de validation croisée", 2, 10, config.DEFAULT_MODELING["cv_folds"], key="pls_folds"
+    )
+    random_state = config.DEFAULT_MODELING["random_state"]
+
+    # --------------------------- PLS global ---------------------------
+    if method == "PLS (global)":
+        if st.button("Lancer la PLS", type="primary", key="pls_go"):
+            try:
+                m = SpectralModeler(random_state)
+                m.fit_pls(X_proc, y, n_lv, cross_validate=False)
+                y_cal = m.predict(X_proc)
+                cal = m.get_metrics(y, y_cal)
+                cv_res = m.cross_validate_pls(X_proc, y, n_lv, folds)
+
+                k1, k2, k3, k4 = st.columns(4)
+                k1.metric("R² (calibration)", f"{cal['R2']:.3f}")
+                k2.metric("RMSEC", f"{cal['RMSE']:.3f}")
+                k3.metric("Q² (CV)", f"{cv_res['R2_cv']:.3f}")
+                k4.metric("RMSECV", f"{cv_res['RMSECV']:.3f}")
+
+                p1, p2 = st.columns(2)
+                with p1:
+                    st.plotly_chart(
+                        viz.predicted_vs_actual_plot(
+                            y, cv_res["y_pred_cv"], "Prédit vs Mesuré (CV)"
+                        ),
+                        width="stretch",
+                    )
+                with p2:
+                    st.plotly_chart(
+                        viz.pls_coefficients_plot(m.get_pls_coefficients(), wn),
+                        width="stretch",
+                    )
+                st.session_state["pls_results"] = pd.DataFrame(
+                    {
+                        "sample_id": dataset.sample_ids,
+                        "mesure": y,
+                        "predit_calibration": np.ravel(y_cal),
+                        "predit_cv": np.ravel(cv_res["y_pred_cv"]),
+                    }
+                )
+            except Exception as exc:
+                logger.error("Erreur PLS : %s\n%s", exc, traceback.format_exc())
+                st.error(f"❌ Erreur PLS : {exc}")
+        return
+
+    # --------------------------- LWPLS ---------------------------
+    st.subheader("Paramètres LWPLS")
+    metric = st.selectbox(
+        "Métrique de distance",
+        ["euclidean", "correlation"],
+        key="lw_metric",
+        help=(
+            "euclidean : distance classique entre spectres prétraités.\n\n"
+            "correlation : 1 - corrélation de Pearson, utile si la forme spectrale "
+            "compte plus que l'intensité absolue."
+        ),
+    )
+    sigma_mode = st.radio(
+        "Réglage de sigma (largeur de bande du noyau)",
+        ["Manuel", "Recherche automatique (grille)"],
+        horizontal=True,
+        key="lw_sigma_mode",
+    )
+    m = SpectralModeler(random_state)
+
+    if sigma_mode == "Manuel":
+        sigma = st.slider(
+            "sigma",
+            0.01,
+            100.0,
+            2.0,
+            0.01,
+            key="lw_sigma",
+            help=(
+                "Petit sigma = modèle très local (risque de surapprentissage). "
+                "Grand sigma = se rapproche de la PLS globale."
+            ),
+        )
+        if st.button("Lancer la validation croisée LWPLS", type="primary", key="lw_go"):
+            try:
+                with st.spinner("Validation croisée LWPLS en cours (plus lent que la PLS)..."):
+                    cv_res = m.cross_validate_lwpls(
+                        X_proc, y, n_components=n_lv, sigma=sigma, metric=metric, cv=folds
+                    )
+                _show_regression_cv(
+                    cv_res, y, f"LWPLS (sigma={sigma:.2f}) - Prédit vs Mesuré (CV)",
+                    "lwpls_results", dataset.sample_ids,
+                )
+            except Exception as exc:
+                logger.error("Erreur LWPLS : %s\n%s", exc, traceback.format_exc())
+                st.error(f"❌ Erreur LWPLS : {exc}")
+    else:
+        st.info(
+            "La recherche automatique teste une grille de valeurs de sigma par validation "
+            "croisée et retient celle qui minimise le RMSECV. Cela peut prendre plusieurs "
+            "secondes selon la taille des données."
+        )
+        if st.button("Rechercher le meilleur sigma", type="primary", key="lw_opt"):
+            try:
+                with st.spinner("Recherche du sigma optimal en cours..."):
+                    opt = m.optimize_lwpls_sigma(
+                        X_proc, y, n_components=n_lv, metric=metric, cv=folds
+                    )
+                    cv_res = m.cross_validate_lwpls(
+                        X_proc, y, n_components=n_lv,
+                        sigma=opt["best_sigma"], metric=metric, cv=folds,
+                    )
+                st.success(
+                    f"Meilleur sigma : **{opt['best_sigma']:.4g}** "
+                    f"(RMSECV = {opt['best_rmsecv']:.4g})"
+                )
+                fig = go.Figure(
+                    go.Scatter(
+                        x=opt["sigma_grid"], y=opt["rmsecv_values"],
+                        mode="lines+markers", name="RMSECV",
+                    )
+                )
+                fig.add_vline(
+                    x=opt["best_sigma"], line_dash="dash", line_color="red",
+                    annotation_text="sigma optimal",
+                )
+                fig.update_layout(
+                    title="Recherche du sigma optimal - RMSECV par validation croisée",
+                    xaxis_title="sigma (échelle log)", yaxis_title="RMSECV",
+                    xaxis_type="log", template=config.PLOT_TEMPLATE,
+                    height=config.PLOT_HEIGHT,
+                )
+                st.plotly_chart(fig, width="stretch")
+                _show_regression_cv(
+                    cv_res, y,
+                    f"LWPLS (sigma optimal={opt['best_sigma']:.3g}) - Prédit vs Mesuré (CV)",
+                    "lwpls_results", dataset.sample_ids,
+                )
+            except Exception as exc:
+                logger.error("Erreur LWPLS : %s\n%s", exc, traceback.format_exc())
+                st.error(f"❌ Erreur LWPLS : {exc}")
+
+    st.caption(
+        "La LWPLS n'ajuste pas un modèle unique : un modèle local est recalculé pour "
+        "chaque spectre à prédire. Elle est donc plus lente que la PLS globale sur de "
+        "grands jeux de données."
+    )
+
+
+# ---------------------------------
 # Application principale
 # ---------------------------------
 
@@ -116,26 +529,53 @@ def main() -> None:
     st.title(f"{config.APP_ICON} {config.APP_TITLE}")
     st.caption(f"Version {config.APP_VERSION}")
 
-    # --- upload ----
+    # --- source des données : fichier uploadé, sinon dataset généré ----
     st.sidebar.header("📁 Données")
     uploaded = st.sidebar.file_uploader(
         "Charger un fichier spectral",
         type=config.ALLOWED_EXTENSIONS,
         help="CSV / Excel : colonnes numériques = nombres d'ondes, autres colonnes = métadonnées.",
     )
-    if uploaded is None:
-        st.info(
-            "Chargez un fichier CSV/Excel dans la barre latérale pour commencer. "
-            "Vous pouvez générer des données d'exemple avec "
-            "`python generate_sample_data.py`."
-        )
-        return
+    source = None
+    if uploaded is not None:
+        source = (uploaded.getvalue(), uploaded.name)
+    elif "generated_file" in st.session_state:
+        source = st.session_state["generated_file"]
+        st.sidebar.info(f"Dataset généré : {source[1]}")
+        if st.sidebar.button("Retirer le dataset généré"):
+            del st.session_state["generated_file"]
+            st.rerun()
 
-    try:
-        dataset = load_file(uploaded.getvalue(), uploaded.name)
-    except Exception as exc:
-        logger.error("Erreur de chargement : %s\n%s", exc, traceback.format_exc())
-        st.error(f"❌ Impossible de charger le fichier : {exc}")
+    dataset = None
+    if source is not None:
+        try:
+            dataset = load_file(*source)
+        except Exception as exc:
+            logger.error("Erreur de chargement : %s\n%s", exc, traceback.format_exc())
+            st.error(f"❌ Impossible de charger le fichier : {exc}")
+
+    tab_gen, tab_viz, tab_pca, tab_pls, tab_clf, tab_export = st.tabs(
+        [
+            "🧬 Génération",
+            "📈 Visualisation",
+            "🔍 PCA",
+            "📉 Régression (PLS / LWPLS)",
+            "🏷️ Classification",
+            "💾 Export",
+        ]
+    )
+
+    with tab_gen:
+        render_generation_tab(has_uploaded_file=uploaded is not None)
+
+    if dataset is None:
+        for tab in (tab_viz, tab_pca, tab_pls, tab_clf, tab_export):
+            with tab:
+                st.info(
+                    "Chargez un fichier CSV/Excel dans la barre latérale, ou générez un "
+                    "dataset dans l'onglet « Génération » puis cliquez sur "
+                    "« Utiliser ce dataset dans l'application »."
+                )
         return
 
     st.sidebar.success(f"{dataset.n_samples} spectres x {dataset.n_features} points")
@@ -145,7 +585,22 @@ def main() -> None:
 
     try:
         pre = SpectralPreprocessor(dataset.wavenumbers)
-        X_raw, wn = pre.select_region(dataset.X, dataset.wavenumbers, *params["region"])
+        X_raw, wn, mask = pre.select_ranges(dataset.X, dataset.wavenumbers, params["ranges"])
+        if wn.size < 3:
+            raise ValueError("Les plages sélectionnées contiennent moins de 3 points.")
+
+        has_gap = bool(np.any(np.diff(np.flatnonzero(mask)) > 1))
+        if has_gap and (
+            params["baseline_method"] != "none"
+            or params["smoothing"]
+            or params["derivative_order"] > 0
+        ):
+            st.sidebar.warning(
+                "Plages non contiguës : baseline, lissage et dérivée sont appliqués sur "
+                "les plages concaténées, ce qui peut créer des artefacts aux jonctions."
+            )
+        st.sidebar.caption(f"{wn.size} points conservés sur {dataset.n_features}")
+
         pre = SpectralPreprocessor(wn)
         X_proc = pre.apply_pipeline(X_raw, dict(params))
     except Exception as exc:
@@ -155,10 +610,6 @@ def main() -> None:
 
     num_cols = SpectralDataLoader.get_numeric_metadata(dataset)
     cat_cols = SpectralDataLoader.get_categorical_metadata(dataset)
-
-    tab_viz, tab_pca, tab_pls, tab_clf, tab_export = st.tabs(
-        ["📈 Visualisation", "🔍 PCA", "📉 Régression PLS", "🏷️ Classification", "💾 Export"]
-    )
 
     # ---------------------------------
     # Onglet Visualisation
@@ -244,61 +695,11 @@ def main() -> None:
             st.error(f"❌ Erreur PCA : {exc}")
 
     # ---------------------------------
-    # Onglet PLS
+    # Onglet Régression (PLS / LWPLS)
     # ---------------------------------
 
     with tab_pls:
-        if not num_cols:
-            st.info("Aucune colonne numérique de métadonnées disponible comme cible.")
-        else:
-            target = st.selectbox("Variable cible", num_cols, key="pls_target")
-            y = dataset.metadata[target].to_numpy(dtype=float)
-            c1, c2 = st.columns(2)
-            n_lv = c1.slider(
-                "Variables latentes", 1, 20, config.DEFAULT_MODELING["pls_n_components"]
-            )
-            folds = c2.slider(
-                "Plis de validation croisée", 2, 10, config.DEFAULT_MODELING["cv_folds"]
-            )
-
-            if st.button("Lancer la PLS", type="primary"):
-                try:
-                    m = SpectralModeler(config.DEFAULT_MODELING["random_state"])
-                    m.fit_pls(X_proc, y, n_lv, cross_validate=False)
-                    y_cal = m.predict(X_proc)
-                    cal = m.get_metrics(y, y_cal)
-                    cv_res = m.cross_validate_pls(X_proc, y, n_lv, folds)
-
-                    k1, k2, k3, k4 = st.columns(4)
-                    k1.metric("R² (calibration)", f"{cal['R2']:.3f}")
-                    k2.metric("RMSEC", f"{cal['RMSE']:.3f}")
-                    k3.metric("Q² (CV)", f"{cv_res['R2_cv']:.3f}")
-                    k4.metric("RMSECV", f"{cv_res['RMSECV']:.3f}")
-
-                    c1, c2 = st.columns(2)
-                    with c1:
-                        st.plotly_chart(
-                            viz.predicted_vs_actual_plot(
-                                y, cv_res["y_pred_cv"], "Prédit vs Mesuré (CV)"
-                            ),
-                            width="stretch",
-                        )
-                    with c2:
-                        st.plotly_chart(
-                            viz.pls_coefficients_plot(m.get_pls_coefficients(), wn),
-                            width="stretch",
-                        )
-                    st.session_state["pls_results"] = pd.DataFrame(
-                        {
-                            "sample_id": dataset.sample_ids,
-                            "mesure": y,
-                            "predit_calibration": np.ravel(y_cal),
-                            "predit_cv": np.ravel(cv_res["y_pred_cv"]),
-                        }
-                    )
-                except Exception as exc:
-                    logger.error("Erreur PLS : %s\n%s", exc, traceback.format_exc())
-                    st.error(f"❌ Erreur PLS : {exc}")
+        render_pls_tab(dataset, X_proc, wn, num_cols)
 
     # ---------------------------------
     # Onglet Classification
@@ -362,6 +763,8 @@ def main() -> None:
             )
         if "pls_results" in st.session_state:
             sheets["PLS"] = st.session_state["pls_results"].set_index("sample_id")
+        if "lwpls_results" in st.session_state:
+            sheets["LWPLS"] = st.session_state["lwpls_results"].set_index("sample_id")
         if "clf_results" in st.session_state:
             sheets["Confusion"] = st.session_state["clf_results"]
         if "pca_scores" in st.session_state:
@@ -387,7 +790,7 @@ def main() -> None:
         )
 
         with st.expander("Paramètres de prétraitement utilisés"):
-            st.json({k: (list(v) if isinstance(v, tuple) else v) for k, v in params.items()})
+            st.json({k: _jsonable(v) for k, v in params.items()})
 
 
 if __name__ == "__main__":

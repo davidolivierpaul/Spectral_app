@@ -109,3 +109,60 @@ def test_input_not_modified(spectra):
         X, {"baseline_method": "polynomial","normalization":"snv"}
     )
     assert np.array_equal(X, X_copy)
+    
+@pytest.fixture
+def preprocessor():
+    return SpectralPreprocessor()
+
+@pytest.fixture
+def sample_data():
+    wavenumbers = np.linspace(600, 1800, 1200)
+    X = np.random.RandomState(42).randn(10, 1200)
+    return X, wavenumbers
+
+class TestRangeSelection:
+    
+    def test_single_range(self, preprocessor, sample_data):
+        X, wn = sample_data
+        X_sel, wn_sel, mask = preprocessor.select_ranges(X, wn, [(1000,1200)])
+        assert wn_sel.min() >= 1000 
+        assert wn_sel.max() <= 1200
+        assert X_sel.shape[0] == X.shape[0]
+        
+    def test_multiple_non_contiguous_ranges(self, preprocessor, sample_data):
+        """Les points entre les ranges doivent être exclus."""
+        X, wn = sample_data
+        X_sel, wn_sel, mask = preprocessor.select_ranges(
+            X, wn, [(900, 1200), (1550, 1750)]
+        )
+        excluded_zone = (wn_sel > 1200) & (wn_sel < 1550)
+        assert not excluded_zone.any()
+        
+    def test_overlapping_ranges_no_duplicates(self, preprocessor, sample_data):
+        """Des ranges qui se chevauchent ne doivênt pas dupliquer de colonnes."""
+        X, wn = sample_data
+        x_sel, wn_sel, mask = preprocessor.select_ranges(
+            X, wn, [(1000, 1100), (1050, 1200)]
+        )
+        assert len(np.unique(wn_sel)) == len(wn_sel)
+
+    def test_empty_ranges_keeps_everything(self, preprocessor, sample_data):
+        X, wn = sample_data
+        X_sel, wn_sel, mask = preprocessor.select_ranges(X, wn, [])
+        assert X_sel.shape[1] == X.shape[1]
+
+
+    def test_invalid_range_raises(self, preprocessor, sample_data):
+        X, wn = sample_data
+        with pytest.raises (ValueError, match="invalide"):
+            preprocessor.select_ranges(X, wn, [(1200, 1000)])
+    
+    def test_range_outside_data_raises(self, preprocessor, sample_data):
+        X, wn = sample_data
+        with pytest.raises (ValueError, match="Aucun point"): 
+            preprocessor.select_ranges(X, wn, [(5000, 6000)])
+        
+    def test_output_shapes_consistent(self, preprocessor, sample_data):
+        X, wn = sample_data
+        X_sel, wn_sel, mask = preprocessor.select_ranges(X, wn, [(900,1400)])
+        assert X_sel.shape[1] == len(wn_sel) == mask.sum()

@@ -15,7 +15,10 @@ Usage :
 import numpy as np
 import pandas as pd
 
-from spectral_tool.data_generation.CHO_Batch_Process_Simulator import CHOBioreactorSimulator
+try:
+    from data_generation.CHO_Batch_Process_Simulator import CHOBioreactorSimulator
+except ImportError:
+    from CHO_Batch_Process_Simulator import CHOBioreactorSimulator
 
 # ----------------------------- Paramètres -----------------------------
 N_BATCHES = 50
@@ -27,22 +30,35 @@ PREFIX = "cho_50_batches"
 # ----------------------------------------------------------------------
 
 
-def generate_batches():
+def generate_batches(
+    n_batches=N_BATCHES,
+    base_seed=BASE_SEED,
+    duration_h=DURATION_H,
+    sim_interval_h=SIM_INTERVAL_H,
+    output_interval_h=OUTPUT_INTERVAL_H,
+    progress_callback=None,
+):
+    """
+    Génère n_batches batchs CHO.
+
+    progress_callback(i, n) est appelé après chaque batch (utile pour l'UI).
+    Retourne (process_all, spectra_all).
+    """
     process_frames = []
     spectra_frames = []
     wn_cols = None
 
-    for b in range(N_BATCHES):
+    for b in range(n_batches):
         sim = CHOBioreactorSimulator(
-            duration_hours=DURATION_H,
-            sampling_interval_hours=SIM_INTERVAL_H,
-            seed=BASE_SEED + b,
+            duration_hours=duration_h,
+            sampling_interval_hours=sim_interval_h,
+            seed=base_seed + b,
         )
         process = sim.run_process_simulation()
         spectra = sim.generate_all_spectra()
 
         # Sous-échantillonnage au pas de sortie (même masque pour les deux)
-        mask = (process["time_h"] % OUTPUT_INTERVAL_H).round(6) == 0
+        mask = (process["time_h"] % output_interval_h).round(6) == 0
         process = process[mask].reset_index(drop=True)
         spectra = spectra[mask.values]
 
@@ -58,6 +74,8 @@ def generate_batches():
         df_spec.insert(0, "time_h", process["time_h"].values)
         df_spec.insert(0, "batch_id", batch_id)
         spectra_frames.append(df_spec)
+        if progress_callback is not None:
+            progress_callback(b + 1, n_batches)
 
     process_all = pd.concat(process_frames, ignore_index=True)
     spectra_all = pd.concat(spectra_frames, ignore_index=True)

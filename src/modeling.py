@@ -27,7 +27,7 @@ API used by app.py:
     m.cross_validate_classifier(X, labels, "svm" | "rf", folds, **kwargs)
 """
 
-from typing import Any, Dict, Optional, Tuple
+from typing import Any, Dict, Optional, Sequence, Tuple
 
 import numpy as np
 import pandas as pd
@@ -154,6 +154,28 @@ class SpectralModeler:
             "y_pred_cv": y_pred_cv,
             "y_pred_cal": y_pred_cal,
         }
+
+    @staticmethod
+    def _check_X(X) -> np.ndarray:
+        """Convert to a finite 2D float array."""
+        arr = X.to_numpy(dtype=float) if isinstance(X, pd.DataFrame) else np.asarray(X, dtype=float)
+        if arr.ndim == 1:
+            arr = arr.reshape(1, -1)
+        if arr.ndim != 2:
+            raise ValueError("X doit être une matrice 2D (échantillons x variables).")
+        if not np.all(np.isfinite(arr)):
+            raise ValueError("X contient des valeurs NaN ou infinies.")
+        return arr
+
+    @staticmethod
+    def _check_y(y, n_samples: int) -> np.ndarray:
+        """Convert to a finite 1D float array of length n_samples."""
+        arr = np.asarray(y, dtype=float).ravel()
+        if arr.shape[0] != n_samples:
+            raise ValueError(f"y ({arr.shape[0]}) doit avoir {n_samples} valeurs.")
+        if not np.all(np.isfinite(arr)):
+            raise ValueError("y contient des valeurs NaN ou infinies.")
+        return arr
 
     def _encode_labels(self, y) -> np.ndarray:
         self.label_encoder = LabelEncoder()
@@ -411,6 +433,198 @@ class SpectralModeler:
 
         logger.info("Optimal PLS components: %d (RMSECV = %.4f)", optimal, rmsecv_values.min())
         return components_range, rmsecv_values, optimal
+    
+    
+    # ------------------------------------------------------------------
+    # --- LWPLS (Locally Weighted PLS)
+    # ------------------------------------------------------------------
+    
+    
+    # 
+#
+    @staticmethod 
+    
+    def _gaussian_weights(X_train: np.ndarray, x_query: np.ndarray, sigma: float, metric: str = "euclidean") -> np.ndarray:
+        """
+        Calcule les poids gaussiens de chaque échantillon d'entraînement par rapport à un point requête, selon une distance au choix.
+        Args:
+            X_train: matrice d'entraînement (n, p).
+            x_query: vecteur requête (p.).
+            sigma: largeur de bande du noyau gaussien (plus sigma est petit, plus le modèle est local)]
+            metric: 'euclidean' (classique) ou 'correlation' (1 - corr, utile si les intensités absolues varient mais la forme spectrale est l'information pertinente).
+        Returns:
+            Vecteur de poids normalisés (somme = 1), shape (n,).
+        """
+        if metric == "euclidean":
+            dists = np.linalg.norm(X_train - x_query, axis=1)
+        elif metric == "correlation":
+            # Distance basée sur 1 - corrélation de Pearson avec le spectre requête
+            Xc = X_train - X_train.mean(axis=1, keepdims=True)
+            xq_c = x_query - x_query.mean()
+            num = Xc @ xq_c
+            denom = (np.linalg.norm(Xc, axis=1) * np.linalg.norm(xq_c)) + 1e-12
+            corr = num / denom
+            dists = 1.0 - corr 
+        else:
+            raise ValueError(f"Métrique inconnue : {metric}")
+        weights = np.exp(-(dists ** 2) / (2.0 * sigma ** 2))
+        total = weights.sum()
+        if total < 1e-12:
+            # Repli : poids uniformes si tous les poids sont numériquement nuls
+            return np.full(len(X_train), 1.0 / len(X_train))
+        return weights / total
+        
+    def predict_lwpls(self, X_train: np.ndarray, y_train: np.ndarray, X_query: np.ndarray, n_components: int = 5, sigma: float = 1.0, 
+                          metric: str = "euclidean", return_weights: bool = False) -> Any:
+        """
+        Prédit y pour chaque speftre de X query via LWPLS (Locally Weighted Partial Least Squares).
+            
+            Principe :
+                Pour chaque échantillon à prédire, un modèle PLS est ré-ajusté localement sur l'ensemble d'entraînement, pondéré par un noyau
+            gaussien centré sur l'échantillon requête (dans l'espace des x).
+            Les échantillons d'entraînement proches de la requête pèsent plus lourd que les échantillons distants, ce qui permet de capturer 
+            des non-linéarités locales que la PLS globale lisse.
+            
+            Args:
+           
+                X_train: spectres d'entraînement, shape (n_train,  n_wavenumbers).
+                y_train: valeurs cibles d'entraînement, shape (n train,).
+                X_query: spectre(s) à prédire, shape (n query, n wavenumbers) ou (n wavenumbers,) pour un seul spectre.
+                n_components: nombre de variables latentes du PLS local. 
+                sigma: largeur de bande du noyau gaussien. Plus petit = modèle plus local (risque de surapprentissage si trop petit).
+                metric: 'euclidean' ou 'correlation' (voir _gaussian_weights).
+                return weights: si True, retourne aussi la matrice des poids utilisée pour chaque prédiction (utile pour diagnostic/UI).
+            Returns:
+                np.ndarray des prédictions, shape (n_query,).
+                Si return_weights=True : tuple (y_pred, weights_matrix) où weights_matrix a la forme (n query, n train).
+            """
+        X_train = self._check_X(X_train)
+        y_train = self._check_y(y_train, X_train.shape[0])
+        X_query = np.asarray(X_query, dtype=float)
+        if X_query.ndim == 1:
+            X_query = X_query.reshape(1, -1)
+        if X_query.shape[1] != X_train.shape[1]:
+            raise ValueError("X query doit avoir le même nombre de variables que x_train "
+        f"({X_train.shape[1]} attendu, {X_query.shape[1]} reçu).")
+        if sigma <= 0:
+            raise ValueError("sigma doit être strictement positif.")
+
+        n_train = X_train.shape[0]
+        n_comp = int(min(n_components, X_train.shape[1], n_train - 1))
+        if n_comp < 1:
+            raise ValueError("Pas assez d'échantillons d'entraînement pour la LWPLS.")
+        n_query = X_query.shape[0]
+        y_pred = np.empty(n_query, dtype=float)
+        weights_matrix = np.empty((n_query, n_train), dtype=float) if return_weights else None
+        for i in range(n_query):
+            xq = X_query[i]
+            weights = self._gaussian_weights(X_train, xq, sigma=sigma, metric=metric)
+            if return_weights:
+                weights_matrix[i] = weights
+                
+            # Centrage pondéré (moyenne pondérée par les poids locaux)
+            x_mean = np.average(X_train, axis=0, weights=weights)
+            y_mean = float(np.average(y_train, weights=weights))
+            Xc = X_train - x_mean
+            yc = y_train - y_mean
+    
+            # Mise à il'échelle des observations par sqrt(poids) : la PLS # classique minimise une somme de carrés non pondérée ; en
+            # multipliant chaque ligne par sqrt(w_i), on retrouve
+            # exactement un critère pondéré équivalent.
+            sw = np.sqrt(weights)[:, None]
+            Xw = Xc * sw
+            yw = (yc * sw.ravel())
+            
+            local_pls = PLSRegression(n_components=n_comp, scale=False)
+            local_pls.fit(Xw, yw)
+
+            xq_centered = (xq - x_mean) .reshape(1, -1)
+            y_pred[i] = float(local_pls.predict(xq_centered).ravel()[0]) + y_mean
+        self._lmpls_last_params = {
+            "n_components": n_comp, "sigma": sigma, "metric": metric, "n_train": n_train, "n_query": n_query,      
+        }
+        logger.info(
+            "LWPLS : %d prédiction(s), %d VL, sigma=%.3g, métrique=%s.", n_query, n_comp, sigma, metric,)
+
+        if return_weights:
+            return y_pred, weights_matrix
+        return y_pred
+    
+    def cross_validate_lwpls(self, X: np.ndarray, y: np.ndarray, n_components: int = 5, sigma: float = 1.0,
+    metric: str = "euclidean", cv: int = 5) -> Dict [str, Any]:
+        """
+        Validation croisée K-fold de la LWPLS.
+        
+        À chaque pli, les échantilions de validation sont prédits par LWPLS entraînée uniquement sur les échantillons du pli d'entraînement
+        (pas de fuite d'information).
+        Returns:
+            dict avec R2_cv (Q'), RMSECV, y V Lcv, n_components, sigma.
+        """
+        X = self._check_X(X)
+        y = self._check_y(y, X.shape[0])
+        cv = int(min(cv, X.shape[0]))
+        if cv < 2:
+            raise ValueError("Au moins 2 plis et 2 échantillons requis.")
+        kf = KFold(n_splits=cv, shuffle=True, random_state=self.random_state)
+        y_pred = np.empty_like(y)
+        
+        for train_idx, val_idx in kf.split(X): 
+            y_pred[val_idx] = self.predict_lwpls(X[train_idx], y[train_idx], X[val_idx], n_components=n_components, sigma=sigma, metric=metric,)
+        return {
+            "R2_cv": float(r2_score(y, y_pred)),
+            "RMSECV": float(np.sqrt(mean_squared_error(y, y_pred))),
+            "y_pred_cv": y_pred,
+            "n_components": n_components,
+            "sigma": sigma,
+            "metric": metric,
+        }
+    def optimize_lwpls_sigma(self, x: np.ndarray, y: np.ndarray, sigma_grid: Optional[Sequence[float]] = None, n_components: int = 5, 
+                             metric: str = "euclidean", cv: int = 5) -> Dict[str, Any]:
+        """
+        Recherche la meilleure largeur de barme sigma par validation croisée (grille de valeurs testées), pour un nombre de VL fixé.
+        Args:
+            sigma_grid: valeurs de sigma à tester. Par défaut, une grille log-espacée entre 0.1x et 10x la distance médiane entre spectres (heuristique raisonnable pour démarrer).
+        
+        Returns:
+            dict avec 'best_sigma', 'best_rmsecv', 'sigma_grid', 'rmsecv_values'.
+        """
+        X = self._check_X(x)
+        y = self._check_y(y, X.shape[0])
+        if sigma_grid is None:
+            # Heuristique : distances par paires sur un sous-échantillon
+            n_sub = min(50, X.shape[0])
+            idx = np.random.RandomState(self.random_state).choice(
+            X.shape[0], n_sub, replace=False
+            )
+            sub = X[idx]
+            dmat = np.linalg.norm(sub[:, None, :] - sub[None, :, :], axis=-1)
+            med_dist = np.median(dmat[dmat > 0]) if np.any(dmat > 0) else 1.0
+            sigma_grid = np.geomspace(max(med_dist * 0.1, 1e-6), med_dist * 10, 8)
+        rmsecv_values = []
+        for sigma in sigma_grid:
+            res = self.cross_validate_lwpls(
+                X, y, n_components=n_components, sigma=float(sigma), metric=metric, cv=cv,
+            )
+            rmsecv_values.append (res["RMSECV"])
+            
+        rmsecv_values = np.array(rmsecv_values)
+        best_idx = int (np.argmin(rmsecv_values))
+        logger.info("Optimisation LWPLS : meilleur sigma=%.4g (RMSECV=%.4g).", sigma_grid[best_idx], rmsecv_values[best_idx],
+        )
+        return {
+            "best_sigma": float(sigma_grid[best_idx]),
+            "best_rmsecv": float(rmsecv_values[best_idx]),
+            "sigma_grid": np.asarray(sigma_grid, dtype=float),
+            "rmsecv_values": rmsecv_values,    
+            
+        }
+
+    
+    
+    
+    
+    
+    
 
     # ------------------------------------------------------------------
     # --- Classification (used by the app)
