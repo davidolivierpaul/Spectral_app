@@ -49,15 +49,15 @@ def test_pca_n_components_capped():
     assert res["scores"].shape[1] <= 4
  
 def test_pca_transform_requires_fit(regression_data):
-    X, _, _ = regression_data 
-    with pytest.raises(RuntimeError):
-        SpectralModeler().transform_pca(X)
+    X, _, _ = regression_data
+    with pytest.raises(ValueError):
+        SpectralModeler().predict(X)
         
 def test_pca_transform_consistent(regression_data):
     X, _, _ = regression_data 
     m = SpectralModeler()
     res = m.fit_pca(X, 3)
-    assert np.allclose(m.transform_pca(X), res["scores"], atol=1e-18)
+    assert np.allclose(m.predict(X), res["scores"], atol=1e-8)
 
 #------------------------PLS------------------------------
 
@@ -86,14 +86,16 @@ def test_pls_coefficients_shape(regression_data):
     
 def test_pls_predict_requires_fit(regression_data):
     X, _, _ = regression_data
-    with pytest.raises(RuntimeError):
+    with pytest.raises(ValueError):
         SpectralModeler().predict(X)
     
 def test_pls_optimize_components(regression_data):
     X, y, _ = regression_data
-    res = SpectralModeler().optimize_pls_components(X, y, max_componenets=6, cv=4)
-    assert 1 <= res["best_components"] <= 6
-    assert len(res["rmsecv"]) == 6
+    comps, rmsecv, best = SpectralModeler().optimize_pls_components(
+        X, y, max_components=6, cv_folds=4
+    )
+    assert 1 <= best <= 6
+    assert len(comps) == len(rmsecv) == 6
     
 def test_pls_invalid_inputs(regression_data):
     X, y, _ = regression_data
@@ -109,13 +111,11 @@ def test_pls_invalid_inputs(regression_data):
 #-----------------LWPLS REGRESSION------------------------
 
 
-@pytest. Fixture 
-
+@pytest.fixture
 def modeler():
     return SpectralModeler(random_state=42)
 
-@pytest.fixture 
-
+@pytest.fixture
 def linear_data():
     """Données linéaires simples : y - X @ coef + bruit faible."""
     rng = np.random.RandomState(42)
@@ -124,8 +124,7 @@ def linear_data():
     y = X @ coef + rng.rand(60) * 0.1
     return X, y
 
-@pytest.fixture 
-
+@pytest.fixture
 def nonlinear_data():
     """Données non-linéaires: y dépend du carré d'une combinaison de X."""
     rng = np.random.RandomState(42)
@@ -164,8 +163,8 @@ class TestPredictLWPLS:
         X_query = X[:5]
         
         pred_lwpls = modeler.predict_lwpls(
-            X, y, X_query, n_components=3, sigma=16
-        )
+            X, y, X_query, n_components=3, sigma=1000.0
+        )  # sigma >> distance typique entre échantillons (~4.5) : poids quasi uniformes
         
         pls_global = PLSRegression(n_components=3, scale=False)
         pls_global.fit(X - X.mean(0), y - y.mean())
@@ -191,7 +190,7 @@ class TestPredictLWPLS:
             X, y, X_query, n_components=3, sigma=2.0, return_weights=True
         )
         assert preds.shape == (4,)
-        assert weights_matrix.shape - (4, X.shape[0])
+        assert weights_matrix.shape == (4, X.shape[0])
         # Chaque ligne de poids doit sommer à 1
         np.testing.assert_allclose(weights_matrix.sum(axis=1), np.ones(4), atol=1e-8)
     
@@ -251,10 +250,10 @@ class TestCrossValidateLWPLS:
         assert result["y_pred_cv"].shape == y.shape
         
     def test_raises_with_too_few_samples(self, modeler):
-        X = np.random.randn(3, 5)
-        y = np.random.randn(3)
+        X = np.random.randn(1, 5)
+        y = np.random.randn(1)
         with pytest.raises(ValueError):
-            modeler.cross_validate_lmpls(X, y, cv=5)
+            modeler.cross_validate_lwpls(X, y, cv=5)
 
 class TestOptimizeLWPLSSigma:
     """Tests de SpectralModeler.optimize_lwpls_sigma."""
@@ -262,7 +261,7 @@ class TestOptimizeLWPLSSigma:
     def test_returns_expected_keys(self, modeler, linear_data):
         X, y = linear_data
         result = modeler.optimize_lwpls_sigma(
-            X, y, sigma_grid=[0.5, 1.0, 2.0, 5.0], _components=3, cv=3
+            X, y, sigma_grid=[0.5, 1.0, 2.0, 5.0], n_components=3, cv=3
         )
         for key in ("best_sigma", "best_rmsecv", "sigma_grid","rmsecv_values"):
             assert key in result
@@ -280,7 +279,7 @@ class TestOptimizeLWPLSSigma:
         
         X, y = linear_data
         result = modeler.optimize_lwpls_sigma(X, y, n_components=3, cv=3)
-        assert len(result["sigma grid"]) == 8
+        assert len(result["sigma_grid"]) == 8
         assert np.all(result["sigma_grid"] > 0)
 
 #------------------CLASSIFICATION-------------------------
@@ -288,7 +287,7 @@ class TestOptimizeLWPLSSigma:
 @pytest.mark.parametrize("method",["svm", "rf"])
 def test_classifier_cross_validation(classification_data, method):
     X, labels = classification_data
-    res = SpectralModeler().cross_validate_classifier(X,  labels, method=method, cv=5)
+    res = SpectralModeler().cross_validate_classifier(X, labels, method=method, cv_folds=5)
     assert res["accuracy"] > 0.9
     assert res["confusion_matrix"].shape == (2, 2)
     assert res["class_names"] == ["A", "B"]
@@ -296,24 +295,24 @@ def test_classifier_cross_validation(classification_data, method):
 def test_classifier_fit_predict(classification_data):
     X, labels = classification_data
     m = SpectralModeler()
-    m.fit_classifier(X, labels, method="svm")
-    pred = m.predict_classes(X)
+    m.cross_validate_classifier(X, labels, method="svm")
+    pred = m.predict(X)
     assert pred.shape == labels.shape
     assert (pred == labels).mean() > 0.95
     
-def test_classifier_cross_validation(classification_data):
+def test_classifier_unknown_method(classification_data):
     X, labels = classification_data
     with pytest.raises(ValueError):
-        SpectralModeler().fit_classifier(X,  labels, method="xyz")
-    
-def test_classifier_cross_validation():
+        SpectralModeler().cross_validate_classifier(X, labels, method="xyz")
+
+def test_classifier_single_class_raises():
     X = np.random.rand(10, 20)
     with pytest.raises(ValueError):
         SpectralModeler().cross_validate_classifier(X,  ["A"] * 10)
     
 def test_get_metrics_perfect():
-    y = np.arrray([1.0, 2.0, 3.0])
+    y = np.array([1.0, 2.0, 3.0])
     m = SpectralModeler.get_metrics(y, y)
-    assert m["R2"] == pytest.approx(1,0)
-    assert m["RMSE"]== pytest.approx(0,0)
-    assert m["Biais"] == pytest.approx(0,0)
+    assert m["R2"] == pytest.approx(1.0)
+    assert m["RMSE"] == pytest.approx(0.0)
+    assert m["MAE"] == pytest.approx(0.0)

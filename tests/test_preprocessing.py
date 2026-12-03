@@ -29,13 +29,13 @@ def test_snv_constant_spectrum_no_nan():
     
 def test_msc_shape_and_finite(spectra):
     X, wn = spectra
-    out = SpectralPreprocessor(wn).snv(X)
+    out = SpectralPreprocessor(wn).msc(X)
     assert out.shape == X.shape
     assert np.all(np.isfinite(out))
     
 def test_minmax_range(spectra):
     X, wn = spectra
-    out = SpectralPreprocessor(wn).snv(X)
+    out = SpectralPreprocessor(wn).minmax(X)
     assert np.allclose(out.min(axis=1), 0)
     assert np.allclose(out.max(axis=1), 1)
     
@@ -44,8 +44,9 @@ def test_baseline_polynomial_removes_linear_baseline(spectra):
     pre = SpectralPreprocessor(wn)
     out = pre.baseline_polynomial(X, order=2)
     assert out.shape == X.shape
-    # La baseline linéaire (0 -> 1.2) est très réduite
-    assert np.abs(out[:, :20]).mean() < np.abs(X[:, :20]).mean()
+    # La baseline linéaire (0 -> 1.2) est très réduite là où elle est la plus forte
+    # (en début de spectre elle vaut ~0 : rien à retirer)
+    assert np.abs(out[:, -20:]).mean() < 0.1 * np.abs(X[:, -20:]).mean()
     
 def test_baseline_als_shape_and_reduction(spectra):
     X, wn = spectra

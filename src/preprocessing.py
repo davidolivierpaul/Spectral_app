@@ -165,7 +165,7 @@ class SpectralPreprocessor:
             raise ValueError("lam doit être > 0 et p dans ]0, 1[.")
         n = X.shape[1]
         # Matrice de différences secondes
-        D = sparse.diags([1, -2, 1], [0, -1, -2], shape=(n, n - 2))
+        D = sparse.diags([1.0, -2.0, 1.0], [0, -1, -2], shape=(n, n - 2))
         DDT = lam * D.dot(D.transpose())
 
         corrected = np.empty_like(X)
