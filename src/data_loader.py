@@ -119,8 +119,27 @@ class SpectralDataLoader:
         """Charge un CSV (détection automatique du séparateur)."""
         if hasattr(file, "seek"):
             file.seek(0)
-        df = pd.read_csv(file, sep=None, engine="python")
+        df = self._read_csv(file)
         return self._dataframe_to_dataset(df, name)
+
+    @staticmethod
+    def _read_csv(file: Any) -> pd.DataFrame:
+        """
+        Lit un CSV. Le séparateur est détecté sur la 1re ligne (`,` `;` tabulation)
+        pour utiliser le moteur C, beaucoup plus rapide que `sep=None` (moteur
+        Python) sur de gros fichiers spectraux. Repli sur la détection automatique.
+        """
+        if hasattr(file, "seek") and hasattr(file, "readline"):
+            file.seek(0)
+            first = file.readline()
+            file.seek(0)
+            header = first.decode("utf-8", errors="ignore") if isinstance(first, bytes) else first
+            counts = {sep: header.count(sep) for sep in (",", ";", "\t")}
+            sep, n = max(counts.items(), key=lambda kv: kv[1])
+            if n > 0:
+                return pd.read_csv(file, sep=sep)
+            file.seek(0)
+        return pd.read_csv(file, sep=None, engine="python")
 
     def _load_excel(self, file: Any, name: str) -> SpectralDataset:
         """Charge la première feuille d'un fichier Excel."""

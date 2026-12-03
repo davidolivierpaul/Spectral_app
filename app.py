@@ -226,12 +226,12 @@ def _generate_simple(n_samples, n_points, wn_lo, wn_hi, noise, seed) -> dict:
     return {"combined": df, "primary": name, "files": {name: _to_csv_bytes(df)}}
 
 
-def render_generation_tab(has_uploaded_file: bool) -> None:
-    """Onglet de génération : paramètres, aperçu, téléchargement, chargement dans l'app."""
+def render_generation_ui() -> None:
+    """Génération : paramètres, aperçu, téléchargement, chargement dans l'app."""
     st.subheader("Générer un dataset")
     st.caption(
-        "Crée un jeu de données de démonstration, le télécharge, ou le charge "
-        "directement dans l'application."
+        "Crée un jeu de données de démonstration, que vous pouvez télécharger "
+        "et/ou analyser directement."
     )
 
     mode = st.radio(
@@ -322,14 +322,59 @@ def render_generation_tab(has_uploaded_file: bool) -> None:
     for col, (fname, data) in zip(cols, result["files"].items()):
         col.download_button(f"⬇️ {fname}", data, fname, "text/csv", key=f"dl_{fname}")
 
-    if st.button("📥 Utiliser ce dataset dans l'application", key="gen_use"):
-        st.session_state["generated_file"] = (result["files"][result["primary"]], result["primary"])
-        st.rerun()
-    if has_uploaded_file:
-        st.info(
-            "Un fichier est déjà chargé dans la barre latérale : il reste prioritaire. "
-            "Retirez-le pour utiliser le dataset généré."
+    if st.button("📥 Analyser ce dataset", type="primary", key="gen_use"):
+        st.session_state["source"] = (
+            result["files"][result["primary"]],
+            result["primary"],
+            "généré",
         )
+        st.rerun()
+
+
+def render_home() -> None:
+    """Page d'accueil : générer un dataset ou utiliser son propre fichier."""
+    mode = st.session_state.get("data_mode")
+
+    if mode is None:
+        st.markdown("### Par où commencer ?")
+        c1, c2 = st.columns(2)
+        with c1.container(border=True):
+            st.markdown("#### 🧬 Générer un dataset")
+            st.write(
+                "Crée un jeu de données de démonstration : bioréacteur CHO multi-batchs "
+                "ou spectres Raman synthétiques simples."
+            )
+            if st.button("Générer un dataset", type="primary", width="stretch", key="home_gen"):
+                st.session_state["data_mode"] = "generate"
+                st.rerun()
+        with c2.container(border=True):
+            st.markdown("#### 📁 Utiliser mon dataset")
+            st.write(
+                "Chargez votre fichier CSV / Excel / JCAMP : colonnes numériques = "
+                "nombres d'ondes, autres colonnes = métadonnées."
+            )
+            if st.button("Charger mon fichier", type="primary", width="stretch", key="home_up"):
+                st.session_state["data_mode"] = "upload"
+                st.rerun()
+        return
+
+    if st.button("← Changer de choix", key="home_back"):
+        st.session_state.pop("data_mode", None)
+        st.rerun()
+
+    if mode == "generate":
+        render_generation_ui()
+    else:
+        st.subheader("Charger mon dataset")
+        uploaded = st.file_uploader(
+            "Fichier spectral",
+            type=config.ALLOWED_EXTENSIONS,
+            help="CSV / Excel : colonnes numériques = nombres d'ondes, autres colonnes = métadonnées.",
+            key="home_uploader",
+        )
+        if uploaded is not None:
+            st.session_state["source"] = (uploaded.getvalue(), uploaded.name, "fichier")
+            st.rerun()
 
 
 # ---------------------------------
@@ -529,34 +574,29 @@ def main() -> None:
     st.title(f"{config.APP_ICON} {config.APP_TITLE}")
     st.caption(f"Version {config.APP_VERSION}")
 
-    # --- source des données : fichier uploadé, sinon dataset généré ----
+    # --- page d'accueil tant qu'aucune source n'est choisie ----
+    source = st.session_state.get("source")
+    if source is None:
+        render_home()
+        return
+
+    data_bytes, data_name, origin = source
     st.sidebar.header("📁 Données")
-    uploaded = st.sidebar.file_uploader(
-        "Charger un fichier spectral",
-        type=config.ALLOWED_EXTENSIONS,
-        help="CSV / Excel : colonnes numériques = nombres d'ondes, autres colonnes = métadonnées.",
-    )
-    source = None
-    if uploaded is not None:
-        source = (uploaded.getvalue(), uploaded.name)
-    elif "generated_file" in st.session_state:
-        source = st.session_state["generated_file"]
-        st.sidebar.info(f"Dataset généré : {source[1]}")
-        if st.sidebar.button("Retirer le dataset généré"):
-            del st.session_state["generated_file"]
-            st.rerun()
+    st.sidebar.caption(f"Source ({origin}) : {data_name}")
+    if st.sidebar.button("↩️ Changer de source", width="stretch"):
+        st.session_state.pop("source", None)
+        st.session_state.pop("data_mode", None)
+        st.rerun()
 
-    dataset = None
-    if source is not None:
-        try:
-            dataset = load_file(*source)
-        except Exception as exc:
-            logger.error("Erreur de chargement : %s\n%s", exc, traceback.format_exc())
-            st.error(f"❌ Impossible de charger le fichier : {exc}")
+    try:
+        dataset = load_file(data_bytes, data_name)
+    except Exception as exc:
+        logger.error("Erreur de chargement : %s\n%s", exc, traceback.format_exc())
+        st.error(f"❌ Impossible de charger le fichier : {exc}")
+        return
 
-    tab_gen, tab_viz, tab_pca, tab_pls, tab_clf, tab_export = st.tabs(
+    tab_viz, tab_pca, tab_pls, tab_clf, tab_export = st.tabs(
         [
-            "🧬 Génération",
             "📈 Visualisation",
             "🔍 PCA",
             "📉 Régression (PLS / LWPLS)",
@@ -564,19 +604,6 @@ def main() -> None:
             "💾 Export",
         ]
     )
-
-    with tab_gen:
-        render_generation_tab(has_uploaded_file=uploaded is not None)
-
-    if dataset is None:
-        for tab in (tab_viz, tab_pca, tab_pls, tab_clf, tab_export):
-            with tab:
-                st.info(
-                    "Chargez un fichier CSV/Excel dans la barre latérale, ou générez un "
-                    "dataset dans l'onglet « Génération » puis cliquez sur "
-                    "« Utiliser ce dataset dans l'application »."
-                )
-        return
 
     st.sidebar.success(f"{dataset.n_samples} spectres x {dataset.n_features} points")
 
